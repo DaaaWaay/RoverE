@@ -1,0 +1,7 @@
+2026-Nov-04 20:09:57
+Computer name:	DAA_LAPTOP
+Number of cores used in calculation:	16
+Configuration name:	Default
+Project name:	Project(2)
+
+Warnings on last iteration: 

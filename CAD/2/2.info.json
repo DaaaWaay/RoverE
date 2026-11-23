@@ -1,0 +1,55 @@
+{
+    "version": 0,
+    "model_name": "suspensionV2.SLDASM",
+    "project_name": "Project(2)",
+    "config_name": "Default",
+    "project_path": "C:\\Users\\dawei\\OneDrive\\Documents\\GitHub\\RoverE\\CAD\\2\\2.xmlconfig",
+    "finished": true,
+    "mesh": {
+        "cells_total": 11657,
+        "cells_fluid": 11657,
+        "cells_solid": 1029,
+        "cells_fluid_containing_solid": 969
+    },
+    "telemetry": {
+        "prepare_geometry_finished": "20:09:41+0000",
+        "prepare_geometry_total_time": 1,
+        "cpu_time_solver_total": 18,
+        "iteration": 74,
+        "travel": 1.631822035072399,
+        "phys_time": 0.0,
+        "time_step": 0.0,
+        "last_iteration_finished": "20:09:57+0000",
+        "cpu_time_per_last_iter": 0,
+        "cpu_time_left": 3,
+        "iterations_per_travel": 46
+    },
+    "goals": [],
+    "settings": {
+        "default_fluids": [
+            "Air"
+        ],
+        "analysis_type": "external",
+        "heat_conduction_in_solids": false,
+        "radiation": false,
+        "time_dependent": false,
+        "gravity": false,
+        "flow_type": "laminar and turbulent",
+        "cavitation": false,
+        "high_mach_number": true,
+        "free_surface": false,
+        "structural": false,
+        "electromagnetism": false
+    },
+    "system_info": {
+        "product_name": "Flow Simulation 2025  x64 / 6784 / SOLVER ver. efd_dev.5608_04.02.2022+HMN_Inlet_Rework_V1+HMN_Inlet_Rework_V2",
+        "cad_version": "SOLIDWORKS 2025 SP4.1",
+        "computer_name": "DAA_LAPTOP",
+        "user_name": "dawei",
+        "os": "Windows 11 (or higher) (Version 10.0.26300)",
+        "cpu": "AMD Ryzen 7 6800HS with Radeon Graphics         ",
+        "number_of_cores": 16,
+        "memory_avail": 14669,
+        "memory_total": 31996
+    }
+}

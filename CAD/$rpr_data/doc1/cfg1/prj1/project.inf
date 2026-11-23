@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<project>
+	<version>1</version>
+	<name>Project(2)</name>
+	<uuid>5642ac23-cdab-4f47-8c88-50f8ea4718f3</uuid>
+	<directory>prj1</directory>
+	<vwr_res_files_dir>2</vwr_res_files_dir>
+	<geom_db_uuid>20a9c650-ed9a-41c3-93b0-9f2a9c06a4fe</geom_db_uuid>
+	<gdb_light_uuid>45433a1f-3ecd-4eb4-bc60-c4f13d95af7b</gdb_light_uuid>
+	<model_geom_uuid/>
+	<template_id/>
+</project>
