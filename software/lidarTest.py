@@ -1,7 +1,7 @@
 import serial, struct
 import matplotlib.pyplot as plt
 
-PORT = "COM11"  # your port
+PORT = "COM12"  # your port
 s = serial.Serial(PORT, 115200, timeout=0.1)
 buf, pts = bytearray(), {}
 plt.ion()
