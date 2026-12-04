@@ -1,25 +1,3 @@
-# Active suspension controller - Raspberry Pi Pico W (RP2040), MicroPython
-#
-# What it does
-#   * Reads an MPU6050 IMU (accelerometer + gyro) over I2C.
-#   * Works out body pitch, roll and vertical (bounce) speed.
-#   * Three PID controllers (pitch, roll, heave) decide how far to move
-#     each of the 4 servos that shift the coilover mounting points.
-#   * Logs all IMU data and servo positions to a CSV file on the Pico's flash.
-#
-# How to use
-#   1. Flash MicroPython for the Pico W.
-#   2. Edit the SETTINGS section below (pins, lock, PID constants, servo limits).
-#   3. Copy this file to the Pico as "main.py" (e.g. with Thonny) so it runs on power-up.
-#   4. Keep the robot still for ~2 s after power-up while the gyro calibrates.
-#   5. Log files appear on the Pico as log_000.csv, log_001.csv, ... (new one per boot).
-#
-# Sign conventions (IMU mounted flat, chip side up, X arrow forward, Y arrow left)
-#   pitch  > 0  = nose down
-#   roll   > 0  = right side down
-#   vz     > 0  = body moving up
-#   "height" command > 0 = raise that corner
-
 import math
 import os
 import struct
@@ -71,7 +49,7 @@ MPU_ADDR = 0x68  # 0x69 if the AD0 pin is pulled high
 
 # Order used everywhere: front-left, front-right, rear-left, rear-right
 CORNER_NAMES = ("FL", "FR", "RL", "RR")
-SERVO_PINS = (6, 7, 8, 9)  # GP2..GP5 = SERVO_1..SERVO_4
+SERVO_PINS = (6, 7, 8, 9)  # GP6..GP9 = SERVO_1..SERVO_4
 
 # ---- Servo setup ------------------------------------------------------------
 SERVO_MIN_US = 500   # pulse width at 0 degrees
@@ -79,7 +57,7 @@ SERVO_MAX_US = 2500  # pulse width at SERVO_RANGE_DEG degrees
 SERVO_RANGE_DEG = 180.0
 
 # Centre (ride-height) angle of each servo. Also the angle used when locked.
-SERVO_CENTER_DEG = (90.0, 90.0, 90.0, 90.0)
+SERVO_CENTER_DEG = (140.0, 20.0, 0.0, 40.0)
 
 # How far each servo may move away from its centre (degrees, both ways).
 # Set this to what your linkage can physically do without binding!
@@ -87,7 +65,7 @@ SERVO_TRAVEL_DEG = 30.0
 
 # +1 if increasing the servo angle RAISES that corner, -1 if it LOWERS it.
 # CHECK THIS on the robot (mirrored left/right servos usually need opposite signs).
-SERVO_DIR = (1, 1, 1, 1)
+SERVO_DIR = (1, -1, -1, 1)
 
 # ---- IMU mounting -----------------------------------------------------------
 # Flip to -1 if the logged/printed pitch or roll comes out with the wrong sign.
@@ -96,12 +74,19 @@ ROLL_SIGN = 1
 
 # ---- Filter / loop ----------------------------------------------------------
 LOOP_HZ = 50              # control loop rate (servos update at 50 Hz anyway)
-COMP_ALPHA = 0.98         # complementary filter: how much to trust the gyro
-HEAVE_LEAK_TIME_S = 1.0   # vertical speed estimate slowly decays to 0 (stops drift)
+
+# Drift correction: gravity (from the accelerometer) is used as the "true down".
+GRAVITY_GAIN = 1.0        # how fast tilt is pulled toward gravity (1/s). Higher = less drift, more bump noise
+GYRO_BIAS_GAIN = 0.1      # how fast the gyro drift estimate learns (1/s^2). 0 = off
+GYRO_BIAS_MAX = 5.0       # largest gyro drift it may learn (deg/s)
+GRAVITY_TRUST_G = 0.1     # only trust gravity when total accel is within 1 +- this (g),
+                          # i.e. ignore it during bumps, hard braking, etc.
+ACCEL_OFFSET_TIME_S = 5.0 # vertical accel offset is learned over this time (stops vz drift)
+HEAVE_LEAK_TIME_S = 1.0   # vertical speed estimate slowly decays to 0 (extra drift protection)
 GYRO_CAL_SAMPLES = 200    # samples averaged at start-up for gyro offset
 
 # ---- Logging ----------------------------------------------------------------
-LOG_ENABLED = True
+LOG_ENABLED = False
 LOG_EVERY_N_LOOPS = 1          # 1 = log every loop (50 rows/s), 2 = every other loop...
 LOG_MIN_FREE_BYTES = 64 * 1024  # stop logging when flash has less than this left
 PRINT_STATUS = True             # print a status line once a second over USB (for testing)
@@ -288,6 +273,9 @@ def main():
     pitch = PITCH_SIGN * math.atan2(-ax, math.sqrt(ay * ay + az * az)) * RAD2DEG
     roll = ROLL_SIGN * math.atan2(ay, az) * RAD2DEG
     vz = 0.0
+    pitch_bias = 0.0     # learned gyro drift (deg/s), on top of the start-up calibration
+    roll_bias = 0.0
+    a_up_offset = 0.0    # learned vertical accel error (m/s^2)
 
     log_file = None
     if LOG_ENABLED:
@@ -328,11 +316,24 @@ def main():
                 imu_errors += 1  # bad I2C read: keep servos where they are, try again
                 continue
 
-            # ---- Pitch / roll: complementary filter ----
-            acc_pitch = PITCH_SIGN * math.atan2(-ax, math.sqrt(ay * ay + az * az)) * RAD2DEG
-            acc_roll = ROLL_SIGN * math.atan2(ay, az) * RAD2DEG
-            pitch = COMP_ALPHA * (pitch + PITCH_SIGN * gy * dt) + (1 - COMP_ALPHA) * acc_pitch
-            roll = COMP_ALPHA * (roll + ROLL_SIGN * gx * dt) + (1 - COMP_ALPHA) * acc_roll
+            # ---- Pitch / roll with drift correction ----
+            # 1) Gyro: fast and smooth, but drifts. Remove the learned drift.
+            pitch += (PITCH_SIGN * gy - pitch_bias) * dt
+            roll += (ROLL_SIGN * gx - roll_bias) * dt
+
+            # 2) Gravity: never drifts, but is only trustworthy when the robot is
+            #    not being shaken or accelerated (total accel close to 1 g).
+            ayz = math.sqrt(ay * ay + az * az)
+            a_total = math.sqrt(ax * ax + ayz * ayz)
+            if abs(a_total - 1.0) < GRAVITY_TRUST_G:
+                pitch_err = PITCH_SIGN * math.atan2(-ax, ayz) * RAD2DEG - pitch
+                roll_err = ROLL_SIGN * math.atan2(ay, az) * RAD2DEG - roll
+                # Pull the angle toward gravity
+                pitch += pitch_err * GRAVITY_GAIN * dt
+                roll += roll_err * GRAVITY_GAIN * dt
+                # If the error keeps pointing one way, the gyro is drifting: learn it
+                pitch_bias = clamp(pitch_bias - pitch_err * GYRO_BIAS_GAIN * dt, -GYRO_BIAS_MAX, GYRO_BIAS_MAX)
+                roll_bias = clamp(roll_bias - roll_err * GYRO_BIAS_GAIN * dt, -GYRO_BIAS_MAX, GYRO_BIAS_MAX)
 
             # ---- Vertical speed (for bounce damping) ----
             # Accel along the world "up" direction, minus gravity, in m/s^2
@@ -342,6 +343,10 @@ def main():
             up_y = math.cos(p) * math.sin(r)
             up_z = math.cos(p) * math.cos(r)
             a_up = (ax * up_x + ay * up_y + az * up_z - 1.0) * G
+            # On average the robot isn't going anywhere vertically, so any long-term
+            # average of a_up is sensor error (e.g. it reads 1.02 g at rest). Remove it.
+            a_up_offset += (a_up - a_up_offset) * dt / ACCEL_OFFSET_TIME_S
+            a_up -= a_up_offset
             # Integrate to speed, with a slow leak back to 0 so it can't drift away
             vz = (vz + a_up * dt) * (1.0 - dt / HEAVE_LEAK_TIME_S)
 
@@ -378,8 +383,8 @@ def main():
                         log_file = None
                         print("Flash nearly full - logging stopped (control keeps running)")
                 if PRINT_STATUS:
-                    print("t=%.1fs pitch=%.1f roll=%.1f vz=%.2f servos=%.0f,%.0f,%.0f,%.0f imu_err=%d" % (
-                        t_ms / 1000, pitch, roll, vz,
+                    print("t=%.1fs pitch=%.1f roll=%.1f vz=%.2f drift=%.2f,%.2f servos=%.0f,%.0f,%.0f,%.0f imu_err=%d" % (
+                        t_ms / 1000, pitch, roll, vz, pitch_bias, roll_bias,
                         servos[0].angle, servos[1].angle, servos[2].angle, servos[3].angle,
                         imu_errors))
     finally:
