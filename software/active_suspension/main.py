@@ -1,16 +1,30 @@
+# Active suspension controller - Raspberry Pi Pico WH (RP2040), MicroPython
+#
+#   * Reads an MPU6050 IMU and works out pitch, roll and bounce speed.
+#   * Three PIDs (pitch, roll, heave) move 4 servos that shift the coilover mounts.
+#   * Over WiFi it streams all IMU + servo data to a laptop and accepts commands
+#     (lock/unlock servos, change PID values). Run laptop_link.py on the laptop.
+#   * The suspension keeps working with or without the laptop connected.
+#
+# Sign conventions (IMU flat, chip side up, X arrow forward, Y arrow left)
+#   pitch > 0 = nose down,  roll > 0 = right side down,  vz > 0 = moving up
+#   corner "height" > 0 = raise that corner
+
 import math
-import os
+import socket
 import struct
 import time
+
+import network
 from machine import I2C, PWM, Pin
 
 # =============================================================================
-# SETTINGS - change these, then re-copy the file to the Pico
+# SETTINGS - these are the values used at power-up.
+# PID values / lock can also be changed live from the laptop (lost on reboot).
 # =============================================================================
 
 # ---- Servo lock -------------------------------------------------------------
 # True  = all servos are held at their centre angle and never move.
-#         (IMU data is still read and logged.)
 # False = active suspension runs normally.
 LOCK_SERVOS = False
 
@@ -41,6 +55,21 @@ HEAVE_MAX_OUT = 10.0
 TARGET_PITCH = 0.0
 TARGET_ROLL = 0.0
 
+# ---- WiFi -------------------------------------------------------------------
+# "ap"      = the Pico makes its own WiFi network; connect the laptop to it.
+#             Works anywhere, no router needed. Pico IP is always 192.168.4.1
+# "station" = the Pico joins an existing network (router / phone hotspot).
+#             The Pico's IP is printed over USB at start-up.
+# None      = WiFi off.
+WIFI_MODE = "ap"
+WIFI_SSID = "RoverE-Suspension"   # network name (made by the Pico in "ap" mode)
+WIFI_PASSWORD = "rovere1234"      # at least 8 characters
+UDP_PORT = 4210
+
+STREAM_EVERY_N_LOOPS = 1      # 1 = send every loop (50 rows/s), 2 = every other loop...
+LAPTOP_TIMEOUT_MS = 5000      # stop streaming if the laptop goes quiet this long
+PRINT_STATUS = True           # print a status line once a second over USB (for testing)
+
 # ---- Pins -------------------------------------------------------------------
 I2C_ID = 0
 I2C_SDA_PIN = 20  # GP20 (physical pin 26)
@@ -68,7 +97,7 @@ SERVO_TRAVEL_DEG = 30.0
 SERVO_DIR = (1, -1, -1, 1)
 
 # ---- IMU mounting -----------------------------------------------------------
-# Flip to -1 if the logged/printed pitch or roll comes out with the wrong sign.
+# Flip to -1 if the pitch or roll comes out with the wrong sign.
 PITCH_SIGN = 1
 ROLL_SIGN = 1
 
@@ -84,12 +113,6 @@ GRAVITY_TRUST_G = 0.1     # only trust gravity when total accel is within 1 +- t
 ACCEL_OFFSET_TIME_S = 5.0 # vertical accel offset is learned over this time (stops vz drift)
 HEAVE_LEAK_TIME_S = 1.0   # vertical speed estimate slowly decays to 0 (extra drift protection)
 GYRO_CAL_SAMPLES = 200    # samples averaged at start-up for gyro offset
-
-# ---- Logging ----------------------------------------------------------------
-LOG_ENABLED = False
-LOG_EVERY_N_LOOPS = 1          # 1 = log every loop (50 rows/s), 2 = every other loop...
-LOG_MIN_FREE_BYTES = 64 * 1024  # stop logging when flash has less than this left
-PRINT_STATUS = True             # print a status line once a second over USB (for testing)
 
 # =============================================================================
 # END OF SETTINGS
@@ -196,7 +219,7 @@ class PID:
         self.kp = kp
         self.ki = ki
         self.kd = kd
-        self.max_out = max_out
+        self.max = max_out
         self.integral = 0.0
         self.prev_error = None
 
@@ -205,10 +228,10 @@ class PID:
         self.prev_error = None
 
     def update(self, error, dt):
-        # Integral, limited so it can never push the output past max_out (anti-windup)
+        # Integral, limited so it can never push the output past max (anti-windup)
         if self.ki != 0:
             self.integral += error * dt
-            limit = self.max_out / abs(self.ki)
+            limit = self.max / abs(self.ki)
             self.integral = clamp(self.integral, -limit, limit)
 
         # Derivative (0 on the first call)
@@ -219,35 +242,109 @@ class PID:
         self.prev_error = error
 
         out = self.kp * error + self.ki * self.integral + self.kd * derivative
-        return clamp(out, -self.max_out, self.max_out)
+        return clamp(out, -self.max, self.max)
 
 
 # -----------------------------------------------------------------------------
-# Logging
+# WiFi link
 # -----------------------------------------------------------------------------
-LOG_HEADER = ("time_ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,"
-              "pitch_deg,roll_deg,vz_ms,"
-              "fl_deg,fr_deg,rl_deg,rr_deg,locked\n")
+# Data rows sent to the laptop start with "D," followed by these columns.
+# (laptop_link.py has the same list - keep them in step.)
+DATA_COLUMNS = ("time_ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,"
+                "pitch_deg,roll_deg,vz_ms,pitch_drift_dps,roll_drift_dps,"
+                "fl_deg,fr_deg,rl_deg,rr_deg,locked")
 
 
-def flash_free_bytes():
-    s = os.statvfs("/")
-    return s[0] * s[3]  # block size * free blocks
+def start_wifi():
+    """Starts WiFi and returns a non-blocking UDP socket, or None if it failed."""
+    if WIFI_MODE is None:
+        return None
+
+    if WIFI_MODE == "ap":
+        wlan = network.WLAN(network.AP_IF)
+        wlan.config(essid=WIFI_SSID, password=WIFI_PASSWORD)
+        wlan.active(True)
+        while not wlan.active():
+            time.sleep_ms(100)
+        print("WiFi network '%s' started" % WIFI_SSID)
+    else:
+        wlan = network.WLAN(network.STA_IF)
+        wlan.active(True)
+        wlan.config(pm=0xa11140)  # WiFi power saving off = lower delay
+        wlan.connect(WIFI_SSID, WIFI_PASSWORD)
+        print("Joining WiFi '%s'..." % WIFI_SSID)
+        for _ in range(150):  # wait up to 15 s
+            if wlan.isconnected():
+                break
+            time.sleep_ms(100)
+        if not wlan.isconnected():
+            print("WiFi failed - running WITHOUT the laptop link")
+            wlan.active(False)
+            return None
+
+    print("Pico IP: %s  UDP port: %d" % (wlan.ifconfig()[0], UDP_PORT))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", UDP_PORT))
+    sock.setblocking(False)
+    return sock
 
 
-def open_new_log():
-    """Creates log_NNN.csv with the next free number."""
-    highest = -1
-    for name in os.listdir():
-        if name.startswith("log_") and name.endswith(".csv"):
+def settings_text(pids, state):
+    """One line listing everything that can be changed from the laptop."""
+    text = "locked=%d target_pitch=%.2f target_roll=%.2f" % (
+        state["locked"], state["target_pitch"], state["target_roll"])
+    for name in ("pitch", "roll", "heave"):
+        p = pids[name]
+        text += " | %s_kp=%g %s_ki=%g %s_kd=%g %s_max=%g" % (
+            name, p.kp, name, p.ki, name, p.kd, name, p.max)
+    return text
+
+
+def handle_command(text, pids, state):
+    """Runs one command from the laptop. Returns the reply text (or None)."""
+    parts = text.split()
+    if not parts or parts[0] == "hello":  # "hello" just says "I'm here"
+        return None
+    cmd = parts[0]
+
+    if cmd == "lock":
+        state["locked"] = True
+    elif cmd == "unlock":
+        for p in pids.values():
+            p.reset()  # start fresh so the servos don't jump
+        state["locked"] = False
+    elif cmd == "reset":
+        for p in pids.values():
+            p.reset()
+    elif cmd == "get":
+        pass
+    elif cmd == "set" and len(parts) >= 3 and len(parts) % 2 == 1:
+        # "set name value [name value ...]" - all are checked before any is changed
+        changes = []
+        for i in range(1, len(parts), 2):
+            name = parts[i]
             try:
-                highest = max(highest, int(name[4:-4]))
+                value = float(parts[i + 1])
             except ValueError:
-                pass
-    name = "log_%03d.csv" % (highest + 1)
-    f = open(name, "w")
-    f.write(LOG_HEADER)
-    return f, name
+                return "ERR not a number: " + parts[i + 1]
+            if name in ("target_pitch", "target_roll"):
+                changes.append((state, name, value))
+                continue
+            axis, _, gain = name.partition("_")
+            if axis not in pids or gain not in ("kp", "ki", "kd", "max"):
+                return "ERR unknown setting: " + name
+            if gain == "max" and value < 0:
+                return "ERR max must be >= 0"
+            changes.append((pids[axis], gain, value))
+        for target, name, value in changes:
+            if isinstance(target, dict):
+                target[name] = value
+            else:
+                setattr(target, name, value)
+    else:
+        return "ERR unknown command: " + text
+
+    return "OK " + settings_text(pids, state)
 
 
 # -----------------------------------------------------------------------------
@@ -260,13 +357,19 @@ def main():
     i2c = I2C(I2C_ID, sda=Pin(I2C_SDA_PIN), scl=Pin(I2C_SCL_PIN), freq=400000)
     imu = MPU6050(i2c, MPU_ADDR)
 
+    sock = start_wifi()
+
     print("Calibrating gyro - keep the robot still...")
     imu.calibrate_gyro(GYRO_CAL_SAMPLES)
     print("Gyro offset (deg/s):", imu.gyro_offset)
 
-    pitch_pid = PID(PITCH_KP, PITCH_KI, PITCH_KD, PITCH_MAX_OUT)
-    roll_pid = PID(ROLL_KP, ROLL_KI, ROLL_KD, ROLL_MAX_OUT)
-    heave_pid = PID(HEAVE_KP, HEAVE_KI, HEAVE_KD, HEAVE_MAX_OUT)
+    pids = {
+        "pitch": PID(PITCH_KP, PITCH_KI, PITCH_KD, PITCH_MAX_OUT),
+        "roll": PID(ROLL_KP, ROLL_KI, ROLL_KD, ROLL_MAX_OUT),
+        "heave": PID(HEAVE_KP, HEAVE_KI, HEAVE_KD, HEAVE_MAX_OUT),
+    }
+    # Things the laptop can change while running
+    state = {"locked": LOCK_SERVOS, "target_pitch": TARGET_PITCH, "target_roll": TARGET_ROLL}
 
     # Start the angle estimate from the accelerometer
     (ax, ay, az), _g = imu.read()
@@ -277,12 +380,11 @@ def main():
     roll_bias = 0.0
     a_up_offset = 0.0    # learned vertical accel error (m/s^2)
 
-    log_file = None
-    if LOG_ENABLED:
-        log_file, log_name = open_new_log()
-        print("Logging to", log_name)
+    laptop = None        # laptop address, learnt from the first message it sends
+    laptop_heard_ms = 0
+    send_errors = 0
 
-    print("Servos LOCKED" if LOCK_SERVOS else "Active suspension running")
+    print("Servos LOCKED" if state["locked"] else "Active suspension running")
 
     period_us = 1000000 // LOOP_HZ
     start_ms = time.ticks_ms()
@@ -292,106 +394,123 @@ def main():
     imu_errors = 0
     last_second_ms = start_ms
 
-    try:
-        while True:
-            # ---- Wait for the next loop tick ----
-            wait = time.ticks_diff(next_us, time.ticks_us())
-            if wait > 0:
-                time.sleep_us(wait)
-                next_us = time.ticks_add(next_us, period_us)
-            else:
-                # Running late (e.g. a slow flash write) - don't try to catch up
-                next_us = time.ticks_add(time.ticks_us(), period_us)
+    while True:
+        # ---- Wait for the next loop tick ----
+        wait = time.ticks_diff(next_us, time.ticks_us())
+        if wait > 0:
+            time.sleep_us(wait)
+            next_us = time.ticks_add(next_us, period_us)
+        else:
+            # Running late - don't try to catch up
+            next_us = time.ticks_add(time.ticks_us(), period_us)
 
-            now_us = time.ticks_us()
-            dt = time.ticks_diff(now_us, last_us) / 1000000.0
-            last_us = now_us
-            dt = clamp(dt, 0.001, 0.1)  # protect the filters against odd values
-            loop_count += 1
+        now_us = time.ticks_us()
+        dt = time.ticks_diff(now_us, last_us) / 1000000.0
+        last_us = now_us
+        dt = clamp(dt, 0.001, 0.1)  # protect the filters against odd values
+        loop_count += 1
 
-            # ---- Read IMU ----
+        # ---- Commands from the laptop (never waits) ----
+        if sock is not None:
+            for _ in range(4):  # handle at most a few per loop
+                try:
+                    data, addr = sock.recvfrom(512)
+                except OSError:
+                    break  # nothing waiting
+                if laptop is None or addr != laptop:
+                    print("Laptop connected:", addr[0])
+                laptop = addr
+                laptop_heard_ms = time.ticks_ms()
+                try:
+                    reply = handle_command(data.decode().strip(), pids, state)
+                except Exception as e:  # a bad message must never stop the suspension
+                    reply = "ERR " + str(e)
+                if reply:
+                    try:
+                        sock.sendto(reply.encode(), laptop)
+                    except OSError:
+                        send_errors += 1
+
+        # ---- Read IMU ----
+        try:
+            (ax, ay, az), (gx, gy, gz) = imu.read()
+        except OSError:
+            imu_errors += 1  # bad I2C read: keep servos where they are, try again
+            continue
+
+        # ---- Pitch / roll with drift correction ----
+        # 1) Gyro: fast and smooth, but drifts. Remove the learned drift.
+        pitch += (PITCH_SIGN * gy - pitch_bias) * dt
+        roll += (ROLL_SIGN * gx - roll_bias) * dt
+
+        # 2) Gravity: never drifts, but is only trustworthy when the robot is
+        #    not being shaken or accelerated (total accel close to 1 g).
+        ayz = math.sqrt(ay * ay + az * az)
+        a_total = math.sqrt(ax * ax + ayz * ayz)
+        if abs(a_total - 1.0) < GRAVITY_TRUST_G:
+            pitch_err = PITCH_SIGN * math.atan2(-ax, ayz) * RAD2DEG - pitch
+            roll_err = ROLL_SIGN * math.atan2(ay, az) * RAD2DEG - roll
+            # Pull the angle toward gravity
+            pitch += pitch_err * GRAVITY_GAIN * dt
+            roll += roll_err * GRAVITY_GAIN * dt
+            # If the error keeps pointing one way, the gyro is drifting: learn it
+            pitch_bias = clamp(pitch_bias - pitch_err * GYRO_BIAS_GAIN * dt, -GYRO_BIAS_MAX, GYRO_BIAS_MAX)
+            roll_bias = clamp(roll_bias - roll_err * GYRO_BIAS_GAIN * dt, -GYRO_BIAS_MAX, GYRO_BIAS_MAX)
+
+        # ---- Vertical speed (for bounce damping) ----
+        # Accel along the world "up" direction, minus gravity, in m/s^2
+        p = pitch * DEG2RAD * PITCH_SIGN
+        r = roll * DEG2RAD * ROLL_SIGN
+        up_x = -math.sin(p)
+        up_y = math.cos(p) * math.sin(r)
+        up_z = math.cos(p) * math.cos(r)
+        a_up = (ax * up_x + ay * up_y + az * up_z - 1.0) * G
+        # On average the robot isn't going anywhere vertically, so any long-term
+        # average of a_up is sensor error (e.g. it reads 1.02 g at rest). Remove it.
+        a_up_offset += (a_up - a_up_offset) * dt / ACCEL_OFFSET_TIME_S
+        a_up -= a_up_offset
+        # Integrate to speed, with a slow leak back to 0 so it can't drift away
+        vz = (vz + a_up * dt) * (1.0 - dt / HEAVE_LEAK_TIME_S)
+
+        # ---- Control ----
+        if state["locked"]:
+            for s in servos:
+                s.set_angle(s.center)
+        else:
+            # Positive outputs mean: raise front / raise right / raise all
+            pitch_out = pids["pitch"].update(pitch - state["target_pitch"], dt)
+            roll_out = pids["roll"].update(roll - state["target_roll"], dt)
+            heave_out = pids["heave"].update(-vz, dt)
+
+            servos[0].set_height(+pitch_out - roll_out + heave_out)  # FL
+            servos[1].set_height(+pitch_out + roll_out + heave_out)  # FR
+            servos[2].set_height(-pitch_out - roll_out + heave_out)  # RL
+            servos[3].set_height(-pitch_out + roll_out + heave_out)  # RR
+
+        # ---- Stream data to the laptop ----
+        t_ms = time.ticks_diff(time.ticks_ms(), start_ms)
+        if laptop is not None and loop_count % STREAM_EVERY_N_LOOPS == 0:
+            row = "D,%d,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%d" % (
+                t_ms, ax, ay, az, gx, gy, gz, pitch, roll, vz, pitch_bias, roll_bias,
+                servos[0].angle, servos[1].angle, servos[2].angle, servos[3].angle,
+                1 if state["locked"] else 0)
             try:
-                (ax, ay, az), (gx, gy, gz) = imu.read()
+                sock.sendto(row.encode(), laptop)
             except OSError:
-                imu_errors += 1  # bad I2C read: keep servos where they are, try again
-                continue
+                send_errors += 1  # WiFi busy: drop this row, never wait
 
-            # ---- Pitch / roll with drift correction ----
-            # 1) Gyro: fast and smooth, but drifts. Remove the learned drift.
-            pitch += (PITCH_SIGN * gy - pitch_bias) * dt
-            roll += (ROLL_SIGN * gx - roll_bias) * dt
-
-            # 2) Gravity: never drifts, but is only trustworthy when the robot is
-            #    not being shaken or accelerated (total accel close to 1 g).
-            ayz = math.sqrt(ay * ay + az * az)
-            a_total = math.sqrt(ax * ax + ayz * ayz)
-            if abs(a_total - 1.0) < GRAVITY_TRUST_G:
-                pitch_err = PITCH_SIGN * math.atan2(-ax, ayz) * RAD2DEG - pitch
-                roll_err = ROLL_SIGN * math.atan2(ay, az) * RAD2DEG - roll
-                # Pull the angle toward gravity
-                pitch += pitch_err * GRAVITY_GAIN * dt
-                roll += roll_err * GRAVITY_GAIN * dt
-                # If the error keeps pointing one way, the gyro is drifting: learn it
-                pitch_bias = clamp(pitch_bias - pitch_err * GYRO_BIAS_GAIN * dt, -GYRO_BIAS_MAX, GYRO_BIAS_MAX)
-                roll_bias = clamp(roll_bias - roll_err * GYRO_BIAS_GAIN * dt, -GYRO_BIAS_MAX, GYRO_BIAS_MAX)
-
-            # ---- Vertical speed (for bounce damping) ----
-            # Accel along the world "up" direction, minus gravity, in m/s^2
-            p = pitch * DEG2RAD * PITCH_SIGN
-            r = roll * DEG2RAD * ROLL_SIGN
-            up_x = -math.sin(p)
-            up_y = math.cos(p) * math.sin(r)
-            up_z = math.cos(p) * math.cos(r)
-            a_up = (ax * up_x + ay * up_y + az * up_z - 1.0) * G
-            # On average the robot isn't going anywhere vertically, so any long-term
-            # average of a_up is sensor error (e.g. it reads 1.02 g at rest). Remove it.
-            a_up_offset += (a_up - a_up_offset) * dt / ACCEL_OFFSET_TIME_S
-            a_up -= a_up_offset
-            # Integrate to speed, with a slow leak back to 0 so it can't drift away
-            vz = (vz + a_up * dt) * (1.0 - dt / HEAVE_LEAK_TIME_S)
-
-            # ---- Control ----
-            if LOCK_SERVOS:
-                for s in servos:
-                    s.set_angle(s.center)
-            else:
-                # Positive outputs mean: raise front / raise right / raise all
-                pitch_out = pitch_pid.update(pitch - TARGET_PITCH, dt)
-                roll_out = roll_pid.update(roll - TARGET_ROLL, dt)
-                heave_out = heave_pid.update(-vz, dt)
-
-                servos[0].set_height(+pitch_out - roll_out + heave_out)  # FL
-                servos[1].set_height(+pitch_out + roll_out + heave_out)  # FR
-                servos[2].set_height(-pitch_out - roll_out + heave_out)  # RL
-                servos[3].set_height(-pitch_out + roll_out + heave_out)  # RR
-
-            # ---- Log ----
-            t_ms = time.ticks_diff(time.ticks_ms(), start_ms)
-            if log_file is not None and loop_count % LOG_EVERY_N_LOOPS == 0:
-                log_file.write("%d,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.1f,%.1f,%.1f,%.1f,%d\n" % (
-                    t_ms, ax, ay, az, gx, gy, gz, pitch, roll, vz,
-                    servos[0].angle, servos[1].angle, servos[2].angle, servos[3].angle,
-                    1 if LOCK_SERVOS else 0))
-
-            # ---- Once a second: save log, check space, print status ----
-            if time.ticks_diff(time.ticks_ms(), last_second_ms) >= 1000:
-                last_second_ms = time.ticks_ms()
-                if log_file is not None:
-                    log_file.flush()
-                    if flash_free_bytes() < LOG_MIN_FREE_BYTES:
-                        log_file.close()
-                        log_file = None
-                        print("Flash nearly full - logging stopped (control keeps running)")
-                if PRINT_STATUS:
-                    print("t=%.1fs pitch=%.1f roll=%.1f vz=%.2f drift=%.2f,%.2f servos=%.0f,%.0f,%.0f,%.0f imu_err=%d" % (
-                        t_ms / 1000, pitch, roll, vz, pitch_bias, roll_bias,
-                        servos[0].angle, servos[1].angle, servos[2].angle, servos[3].angle,
-                        imu_errors))
-    finally:
-        # Runs on Ctrl+C / Thonny stop / crash: make sure the log is saved
-        if log_file is not None:
-            log_file.close()
-            print("Log closed")
+        # ---- Once a second: check laptop, print status ----
+        if time.ticks_diff(time.ticks_ms(), last_second_ms) >= 1000:
+            last_second_ms = time.ticks_ms()
+            if laptop is not None and time.ticks_diff(last_second_ms, laptop_heard_ms) > LAPTOP_TIMEOUT_MS:
+                print("Laptop gone quiet - streaming stopped")
+                laptop = None
+            if PRINT_STATUS:
+                print("t=%.1fs pitch=%.1f roll=%.1f vz=%.2f drift=%.2f,%.2f servos=%.0f,%.0f,%.0f,%.0f "
+                      "locked=%d laptop=%s imu_err=%d send_err=%d" % (
+                          t_ms / 1000, pitch, roll, vz, pitch_bias, roll_bias,
+                          servos[0].angle, servos[1].angle, servos[2].angle, servos[3].angle,
+                          state["locked"], "yes" if laptop else "no", imu_errors, send_errors))
 
 
 main()
