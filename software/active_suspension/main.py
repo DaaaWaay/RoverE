@@ -5,9 +5,12 @@
 #   * Over WiFi it streams all IMU + servo data to a laptop and accepts commands
 #     (lock/unlock servos, change PID values). Run laptop_link.py on the laptop.
 #   * The suspension keeps working with or without the laptop connected.
+#   * Drives the rover through a Cytron MDD20A motor driver, controlled from the
+#     laptop GUI. Motors stop by themselves if the laptop stops sending.
 #
 # Sign conventions (IMU flat, chip side up, X arrow forward, Y arrow left)
 #   pitch > 0 = nose down,  roll > 0 = right side down,  vz > 0 = moving up
+#   (use the IMU mounting settings / GUI if your IMU is mounted another way)
 #   corner "height" > 0 = raise that corner
 
 import math
@@ -50,8 +53,7 @@ PITCH_MAX_OUT = 25.0
 ROLL_MAX_OUT = 25.0
 HEAVE_MAX_OUT = 10.0
 
-# Body angle to hold (degrees). Leave at 0 for level. Can also be used to
-# trim out an IMU that is not mounted perfectly flat.
+# Body angle to hold (degrees), measured from the IMU zero. Leave at 0 for level.
 TARGET_PITCH = 0.0
 TARGET_ROLL = 0.0
 
@@ -85,21 +87,62 @@ SERVO_MIN_US = 500   # pulse width at 0 degrees
 SERVO_MAX_US = 2500  # pulse width at SERVO_RANGE_DEG degrees
 SERVO_RANGE_DEG = 180.0
 
-# Centre (ride-height) angle of each servo. Also the angle used when locked.
-SERVO_CENTER_DEG = (140.0, 20.0, 0.0, 40.0)
+# Origin: centre (ride-height) angle of each servo. Also the angle used when locked.
+SERVO_CENTER_DEG = (110.0, 60.0, 60.0, 100.0)
 
-# How far each servo may move away from its centre (degrees, both ways).
+# Range: how far each servo may move away from its origin (degrees, both ways).
 # Set this to what your linkage can physically do without binding!
-SERVO_TRAVEL_DEG = 30.0
+SERVO_TRAVEL_DEG = (30.0, 30.0, 30.0, 30.0)
+# (Origin and range can also be changed live from the laptop GUI.)
 
 # +1 if increasing the servo angle RAISES that corner, -1 if it LOWERS it.
 # CHECK THIS on the robot (mirrored left/right servos usually need opposite signs).
 SERVO_DIR = (1, -1, -1, 1)
 
+# ---- Drive motors (Cytron MDD20A) ------------------------------------------
+# One line per MDD20A channel: (PWM pin, DIR pin, side, reversed)
+#   side     = "left" or "right" (skid steering)
+#   reversed = True if that motor spins backwards when driving forward
+# Connect the MDD20A GND to a Pico GND as well!
+MOTOR_CHANNELS = (
+    (10, 11, "left", False),   # MDD20A #1, channel 1: PWM1 = GP10, DIR1 = GP11
+    (12, 13, "right", False),  # MDD20A #1, channel 2: PWM2 = GP12, DIR2 = GP13
+    # Second MDD20A, when it's wired up - just remove the # :
+    # (14, 15, "left", False),   # MDD20A #2, channel 1: PWM1 = GP14, DIR1 = GP15
+    # (16, 17, "right", False),  # MDD20A #2, channel 2: PWM2 = GP16, DIR2 = GP17
+)
+
+# Voltage limit: the motors are rated 12 V but the supply is 20 V, so the PWM
+# duty cycle is capped at 12/20 = 60%. The average voltage the motors see then
+# never goes over their rating. If your battery is higher when fully charged
+# (e.g. 21 V), put that number here.
+MOTOR_SUPPLY_V = 20.0
+MOTOR_RATED_V = 12.0
+
+MOTOR_PWM_HZ = 20000          # MDD20A takes up to 20 kHz (silent)
+MOTOR_RAMP_TIME_S = 0.5       # time to go from stop to full speed (gentler on gears/battery)
+DRIVE_TIMEOUT_MS = 500        # stop the motors if no drive command for this long
+
 # ---- IMU mounting -----------------------------------------------------------
-# Flip to -1 if the pitch or roll comes out with the wrong sign.
-PITCH_SIGN = 1
-ROLL_SIGN = 1
+# (All of these can also be changed live from the laptop GUI.)
+# Default assumes: chip side up, X arrow pointing forward, Y arrow pointing left.
+IMU_FLIP_PITCH = False   # True if nose-down shows as negative pitch
+IMU_FLIP_ROLL = False    # True if right-side-down shows as negative roll
+IMU_SWAP_AXES = False    # True if the IMU is turned 90 deg (pitch and roll swapped)
+IMU_UPSIDE_DOWN = False  # True if the chip faces down
+
+# Where the IMU is, measured from the point the body pitches/rolls about
+# (roughly the middle of the robot between the wheels), in metres.
+# Used to stop tilting from looking like bounce to the heave controller.
+IMU_OFFSET_FORWARD_M = 0.0  # + = IMU is in front of the centre
+IMU_OFFSET_LEFT_M = 0.0     # + = IMU is left of the centre
+
+# IMU zero (re-centre): the raw IMU angle that counts as "level" (degrees).
+# Easiest way to set it: park the robot level, press "Zero IMU here" in the
+# laptop GUI, then copy the values it shows into here.
+# Re-zero after changing "upside down".
+IMU_PITCH_ZERO = 0.0
+IMU_ROLL_ZERO = 0.0
 
 # ---- Filter / loop ----------------------------------------------------------
 LOOP_HZ = 50              # control loop rate (servos update at 50 Hz anyway)
@@ -189,18 +232,17 @@ class MPU6050:
 # Servo
 # -----------------------------------------------------------------------------
 class Servo:
-    def __init__(self, pin, center, direction):
+    def __init__(self, pin, center, travel, direction):
         self.pwm = PWM(Pin(pin))
         self.pwm.freq(50)
-        self.center = center
+        self.center = center    # origin angle (deg)
+        self.travel = travel    # allowed movement either side of the origin (deg)
         self.direction = direction
-        self.min_angle = center - SERVO_TRAVEL_DEG
-        self.max_angle = center + SERVO_TRAVEL_DEG
         self.angle = center
         self.set_angle(center)
 
     def set_angle(self, angle):
-        angle = clamp(angle, self.min_angle, self.max_angle)
+        angle = clamp(angle, self.center - self.travel, self.center + self.travel)
         angle = clamp(angle, 0.0, SERVO_RANGE_DEG)
         pulse_us = SERVO_MIN_US + (SERVO_MAX_US - SERVO_MIN_US) * angle / SERVO_RANGE_DEG
         self.pwm.duty_ns(int(pulse_us * 1000))
@@ -209,6 +251,31 @@ class Servo:
     def set_height(self, height):
         """height > 0 raises this corner. Units: servo degrees from centre."""
         self.set_angle(self.center + self.direction * height)
+
+
+# -----------------------------------------------------------------------------
+# Drive motor (one MDD20A channel)
+# -----------------------------------------------------------------------------
+# Highest PWM duty allowed, so the motors never see more than their rated voltage
+MOTOR_MAX_DUTY = min(1.0, MOTOR_RATED_V / MOTOR_SUPPLY_V)
+
+
+class Motor:
+    def __init__(self, pwm_pin, dir_pin, reversed_):
+        self.dir = Pin(dir_pin, Pin.OUT, value=0)
+        self.pwm = PWM(Pin(pwm_pin))
+        self.pwm.freq(MOTOR_PWM_HZ)
+        self.pwm.duty_u16(0)  # stopped
+        self.reversed = reversed_
+
+    def set(self, speed):
+        """speed: -1 (full reverse) .. 0 (stop) .. 1 (full forward).
+        Full = MOTOR_MAX_DUTY, never more."""
+        speed = clamp(speed, -1.0, 1.0)
+        if self.reversed:
+            speed = -speed
+        self.dir.value(1 if speed < 0 else 0)
+        self.pwm.duty_u16(int(abs(speed) * MOTOR_MAX_DUTY * 65535))
 
 
 # -----------------------------------------------------------------------------
@@ -252,7 +319,7 @@ class PID:
 # (laptop_link.py has the same list - keep them in step.)
 DATA_COLUMNS = ("time_ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,"
                 "pitch_deg,roll_deg,vz_ms,pitch_drift_dps,roll_drift_dps,"
-                "fl_deg,fr_deg,rl_deg,rr_deg,locked")
+                "fl_deg,fr_deg,rl_deg,rr_deg,locked,drive_left,drive_right")
 
 
 def start_wifi():
@@ -289,25 +356,70 @@ def start_wifi():
     return sock
 
 
-def settings_text(pids, state):
+IMU_BOOL_SETTINGS = ("flip_pitch", "flip_roll", "swap_axes", "upside_down")
+IMU_OFFSET_SETTINGS = ("imu_fwd_m", "imu_left_m")
+
+
+def to_robot(pitch, roll, state):
+    """Turns raw IMU pitch/roll (angles or rates) into the robot's pitch/roll,
+    using the mounting settings (swap, flips)."""
+    if state["swap_axes"]:
+        pitch, roll = roll, pitch
+    if state["flip_pitch"]:
+        pitch = -pitch
+    if state["flip_roll"]:
+        roll = -roll
+    return pitch, roll
+
+
+def settings_text(pids, state, servos):
     """One line listing everything that can be changed from the laptop."""
-    text = "locked=%d target_pitch=%.2f target_roll=%.2f" % (
-        state["locked"], state["target_pitch"], state["target_roll"])
+    text = "locked=%d target_pitch=%.2f target_roll=%.2f pitch_zero=%.2f roll_zero=%.2f" % (
+        state["locked"], state["target_pitch"], state["target_roll"],
+        state["pitch_zero"], state["roll_zero"])
+    text += " | flip_pitch=%d flip_roll=%d swap_axes=%d upside_down=%d imu_fwd_m=%g imu_left_m=%g" % (
+        state["flip_pitch"], state["flip_roll"], state["swap_axes"], state["upside_down"],
+        state["imu_fwd_m"], state["imu_left_m"])
     for name in ("pitch", "roll", "heave"):
         p = pids[name]
         text += " | %s_kp=%g %s_ki=%g %s_kd=%g %s_max=%g" % (
             name, p.kp, name, p.ki, name, p.kd, name, p.max)
+    text += " |"
+    for corner, s in zip(CORNER_NAMES, servos):
+        c = corner.lower()
+        text += " %s_center=%g %s_travel=%g" % (c, s.center, c, s.travel)
     return text
 
 
-def handle_command(text, pids, state):
-    """Runs one command from the laptop. Returns the reply text (or None)."""
+def handle_command(text, pids, state, servos, pitch, roll):
+    """Runs one command from the laptop. Returns the reply text (or None).
+    pitch / roll are the current measured angles (before the IMU zero)."""
     parts = text.split()
     if not parts or parts[0] == "hello":  # "hello" just says "I'm here"
         return None
     cmd = parts[0]
 
-    if cmd == "lock":
+    if cmd == "drive":
+        # "drive <left> <right>", each -1..1. Sent ~10 times a second while driving.
+        # No reply (too frequent). The motors stop if these stop arriving.
+        if len(parts) != 3:
+            return "ERR use: drive <left> <right>"
+        try:
+            left = clamp(float(parts[1]), -1.0, 1.0)
+            right = clamp(float(parts[2]), -1.0, 1.0)
+        except ValueError:
+            return "ERR drive values must be numbers"
+        state["drive_target"] = (left, right)
+        state["drive_ms"] = time.ticks_ms()
+        return None
+
+    if cmd == "zero":
+        # Re-centre: whatever angle the robot is at now becomes "level"
+        state["pitch_zero"] = pitch
+        state["roll_zero"] = roll
+        for p in pids.values():
+            p.reset()  # old integral was built against the old level
+    elif cmd == "lock":
         state["locked"] = True
     elif cmd == "unlock":
         for p in pids.values():
@@ -327,8 +439,35 @@ def handle_command(text, pids, state):
                 value = float(parts[i + 1])
             except ValueError:
                 return "ERR not a number: " + parts[i + 1]
-            if name in ("target_pitch", "target_roll"):
+            if name in ("target_pitch", "target_roll", "pitch_zero", "roll_zero"):
                 changes.append((state, name, value))
+                continue
+            if name in IMU_BOOL_SETTINGS:
+                if value not in (0, 1):
+                    return "ERR %s must be 0 or 1" % name
+                if (value == 1) != state[name]:  # mounting really changes
+                    changes.append((pids, "reset", True))
+                    if name == "upside_down":
+                        # The filter's angle is now meaningless: start it again
+                        changes.append((state, "restart_filter", True))
+                        changes.append((state, "pitch_zero", 0.0))
+                        changes.append((state, "roll_zero", 0.0))
+                changes.append((state, name, value == 1))
+                continue
+            if name in IMU_OFFSET_SETTINGS:
+                if not -2.0 <= value <= 2.0:
+                    return "ERR %s must be -2..2 m" % name
+                changes.append((state, name, value))
+                continue
+            corner, _, what = name.partition("_")
+            if corner.upper() in CORNER_NAMES:  # e.g. fl_center, rr_travel
+                if what not in ("center", "travel"):
+                    return "ERR unknown setting: " + name
+                if what == "center" and not 0 <= value <= SERVO_RANGE_DEG:
+                    return "ERR %s must be 0..%g" % (name, SERVO_RANGE_DEG)
+                if what == "travel" and not 0 <= value <= SERVO_RANGE_DEG / 2:
+                    return "ERR %s must be 0..%g" % (name, SERVO_RANGE_DEG / 2)
+                changes.append((servos[CORNER_NAMES.index(corner.upper())], what, value))
                 continue
             axis, _, gain = name.partition("_")
             if axis not in pids or gain not in ("kp", "ki", "kd", "max"):
@@ -337,27 +476,49 @@ def handle_command(text, pids, state):
                 return "ERR max must be >= 0"
             changes.append((pids[axis], gain, value))
         for target, name, value in changes:
-            if isinstance(target, dict):
+            if target is pids:  # mounting changed: old integrals are wrong now
+                for p in pids.values():
+                    p.reset()
+            elif isinstance(target, dict):
                 target[name] = value
             else:
                 setattr(target, name, value)
     else:
         return "ERR unknown command: " + text
 
-    return "OK " + settings_text(pids, state)
+    return "OK " + settings_text(pids, state, servos)
 
 
 # -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
 def main():
-    # Servos first, so they go straight to centre on power-up
-    servos = [Servo(SERVO_PINS[i], SERVO_CENTER_DEG[i], SERVO_DIR[i]) for i in range(4)]
+    # Motors first, so they are definitely stopped
+    left_motors = [Motor(pwm, d, rev) for pwm, d, side, rev in MOTOR_CHANNELS if side == "left"]
+    right_motors = [Motor(pwm, d, rev) for pwm, d, side, rev in MOTOR_CHANNELS if side == "right"]
+    print("Motors: %d left, %d right, max duty %d%%" % (
+        len(left_motors), len(right_motors), MOTOR_MAX_DUTY * 100))
+
+    # Servos next, so they go straight to centre on power-up
+    servos = [Servo(SERVO_PINS[i], SERVO_CENTER_DEG[i], SERVO_TRAVEL_DEG[i], SERVO_DIR[i])
+              for i in range(4)]
+
+    # WiFi before the IMU, so the network always shows up even if the IMU has a problem
+    sock = start_wifi()
+    led = Pin("LED", Pin.OUT)
+    led.value(1 if sock else 0)  # Pico's own LED on = WiFi is up
 
     i2c = I2C(I2C_ID, sda=Pin(I2C_SDA_PIN), scl=Pin(I2C_SCL_PIN), freq=400000)
-    imu = MPU6050(i2c, MPU_ADDR)
-
-    sock = start_wifi()
+    imu = None
+    while imu is None:
+        try:
+            imu = MPU6050(i2c, MPU_ADDR)
+        except OSError as e:
+            print("IMU error:", e, "- found on I2C:", [hex(a) for a in i2c.scan()],
+                  "- retrying in 1 s")
+            led.toggle()  # LED blinks = waiting for the IMU
+            time.sleep_ms(1000)
+    led.value(1 if sock else 0)
 
     print("Calibrating gyro - keep the robot still...")
     imu.calibrate_gyro(GYRO_CAL_SAMPLES)
@@ -369,16 +530,23 @@ def main():
         "heave": PID(HEAVE_KP, HEAVE_KI, HEAVE_KD, HEAVE_MAX_OUT),
     }
     # Things the laptop can change while running
-    state = {"locked": LOCK_SERVOS, "target_pitch": TARGET_PITCH, "target_roll": TARGET_ROLL}
+    state = {"locked": LOCK_SERVOS, "target_pitch": TARGET_PITCH, "target_roll": TARGET_ROLL,
+             "pitch_zero": IMU_PITCH_ZERO, "roll_zero": IMU_ROLL_ZERO,
+             "flip_pitch": IMU_FLIP_PITCH, "flip_roll": IMU_FLIP_ROLL,
+             "swap_axes": IMU_SWAP_AXES, "upside_down": IMU_UPSIDE_DOWN,
+             "imu_fwd_m": IMU_OFFSET_FORWARD_M, "imu_left_m": IMU_OFFSET_LEFT_M,
+             "restart_filter": True,  # True = (re)start the angle estimate next loop
+             "drive_target": (0.0, 0.0), "drive_ms": time.ticks_ms()}
+    drive_left = drive_right = 0.0  # actual motor speeds (after ramping)
 
-    # Start the angle estimate from the accelerometer
-    (ax, ay, az), _g = imu.read()
-    pitch = PITCH_SIGN * math.atan2(-ax, math.sqrt(ay * ay + az * az)) * RAD2DEG
-    roll = ROLL_SIGN * math.atan2(ay, az) * RAD2DEG
+    # Filter state. pitch/roll here are RAW IMU angles (IMU's own frame);
+    # the mounting settings are applied afterwards (see to_robot).
+    pitch = roll = 0.0
     vz = 0.0
     pitch_bias = 0.0     # learned gyro drift (deg/s), on top of the start-up calibration
     roll_bias = 0.0
     a_up_offset = 0.0    # learned vertical accel error (m/s^2)
+    v_rot_prev = 0.0     # IMU's vertical speed caused by tilting (m/s), last loop
 
     laptop = None        # laptop address, learnt from the first message it sends
     laptop_heard_ms = 0
@@ -422,7 +590,7 @@ def main():
                 laptop = addr
                 laptop_heard_ms = time.ticks_ms()
                 try:
-                    reply = handle_command(data.decode().strip(), pids, state)
+                    reply = handle_command(data.decode().strip(), pids, state, servos, pitch, roll)
                 except Exception as e:  # a bad message must never stop the suspension
                     reply = "ERR " + str(e)
                 if reply:
@@ -431,6 +599,17 @@ def main():
                     except OSError:
                         send_errors += 1
 
+        # ---- Drive motors (before the IMU, so a bad IMU read can't skip this) ----
+        if time.ticks_diff(time.ticks_ms(), state["drive_ms"]) > DRIVE_TIMEOUT_MS:
+            state["drive_target"] = (0.0, 0.0)  # laptop gone quiet: stop
+        step = dt / MOTOR_RAMP_TIME_S  # largest speed change allowed this loop
+        drive_left += clamp(state["drive_target"][0] - drive_left, -step, step)
+        drive_right += clamp(state["drive_target"][1] - drive_right, -step, step)
+        for m in left_motors:
+            m.set(drive_left)
+        for m in right_motors:
+            m.set(drive_right)
+
         # ---- Read IMU ----
         try:
             (ax, ay, az), (gx, gy, gz) = imu.read()
@@ -438,18 +617,30 @@ def main():
             imu_errors += 1  # bad I2C read: keep servos where they are, try again
             continue
 
-        # ---- Pitch / roll with drift correction ----
+        # Chip facing down = turned 180 deg about X: Y and Z point the other way
+        if state["upside_down"]:
+            ay, az, gy, gz = -ay, -az, -gy, -gz
+
+        # Start (or restart after a mounting change) the angle estimate from gravity
+        if state["restart_filter"]:
+            state["restart_filter"] = False
+            pitch = math.atan2(-ax, math.sqrt(ay * ay + az * az)) * RAD2DEG
+            roll = math.atan2(ay, az) * RAD2DEG
+            pitch_bias = roll_bias = 0.0
+            vz = 0.0
+
+        # ---- Pitch / roll with drift correction (raw IMU frame) ----
         # 1) Gyro: fast and smooth, but drifts. Remove the learned drift.
-        pitch += (PITCH_SIGN * gy - pitch_bias) * dt
-        roll += (ROLL_SIGN * gx - roll_bias) * dt
+        pitch += (gy - pitch_bias) * dt
+        roll += (gx - roll_bias) * dt
 
         # 2) Gravity: never drifts, but is only trustworthy when the robot is
         #    not being shaken or accelerated (total accel close to 1 g).
         ayz = math.sqrt(ay * ay + az * az)
         a_total = math.sqrt(ax * ax + ayz * ayz)
         if abs(a_total - 1.0) < GRAVITY_TRUST_G:
-            pitch_err = PITCH_SIGN * math.atan2(-ax, ayz) * RAD2DEG - pitch
-            roll_err = ROLL_SIGN * math.atan2(ay, az) * RAD2DEG - roll
+            pitch_err = math.atan2(-ax, ayz) * RAD2DEG - pitch
+            roll_err = math.atan2(ay, az) * RAD2DEG - roll
             # Pull the angle toward gravity
             pitch += pitch_err * GRAVITY_GAIN * dt
             roll += roll_err * GRAVITY_GAIN * dt
@@ -457,10 +648,15 @@ def main():
             pitch_bias = clamp(pitch_bias - pitch_err * GYRO_BIAS_GAIN * dt, -GYRO_BIAS_MAX, GYRO_BIAS_MAX)
             roll_bias = clamp(roll_bias - roll_err * GYRO_BIAS_GAIN * dt, -GYRO_BIAS_MAX, GYRO_BIAS_MAX)
 
+        # ---- Robot pitch/roll: relative to the IMU zero, with mounting applied ----
+        # Used for control, logging and display.
+        pitch_rel, roll_rel = to_robot(pitch - state["pitch_zero"], roll - state["roll_zero"], state)
+        pitch_rate, roll_rate = to_robot(gy - pitch_bias, gx - roll_bias, state)  # deg/s
+
         # ---- Vertical speed (for bounce damping) ----
         # Accel along the world "up" direction, minus gravity, in m/s^2
-        p = pitch * DEG2RAD * PITCH_SIGN
-        r = roll * DEG2RAD * ROLL_SIGN
+        p = pitch * DEG2RAD
+        r = roll * DEG2RAD
         up_x = -math.sin(p)
         up_y = math.cos(p) * math.sin(r)
         up_z = math.cos(p) * math.cos(r)
@@ -469,8 +665,13 @@ def main():
         # average of a_up is sensor error (e.g. it reads 1.02 g at rest). Remove it.
         a_up_offset += (a_up - a_up_offset) * dt / ACCEL_OFFSET_TIME_S
         a_up -= a_up_offset
+        # An IMU away from the centre moves up/down when the body tilts
+        # (e.g. in front of the centre it drops when the nose dips). Work out that
+        # speed and take its change out, so only real bounce is left.
+        v_rot = (-state["imu_fwd_m"] * pitch_rate + state["imu_left_m"] * roll_rate) * DEG2RAD
         # Integrate to speed, with a slow leak back to 0 so it can't drift away
-        vz = (vz + a_up * dt) * (1.0 - dt / HEAVE_LEAK_TIME_S)
+        vz = (vz + a_up * dt - (v_rot - v_rot_prev)) * (1.0 - dt / HEAVE_LEAK_TIME_S)
+        v_rot_prev = v_rot
 
         # ---- Control ----
         if state["locked"]:
@@ -478,8 +679,8 @@ def main():
                 s.set_angle(s.center)
         else:
             # Positive outputs mean: raise front / raise right / raise all
-            pitch_out = pids["pitch"].update(pitch - state["target_pitch"], dt)
-            roll_out = pids["roll"].update(roll - state["target_roll"], dt)
+            pitch_out = pids["pitch"].update(pitch_rel - state["target_pitch"], dt)
+            roll_out = pids["roll"].update(roll_rel - state["target_roll"], dt)
             heave_out = pids["heave"].update(-vz, dt)
 
             servos[0].set_height(+pitch_out - roll_out + heave_out)  # FL
@@ -490,10 +691,10 @@ def main():
         # ---- Stream data to the laptop ----
         t_ms = time.ticks_diff(time.ticks_ms(), start_ms)
         if laptop is not None and loop_count % STREAM_EVERY_N_LOOPS == 0:
-            row = "D,%d,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%d" % (
-                t_ms, ax, ay, az, gx, gy, gz, pitch, roll, vz, pitch_bias, roll_bias,
+            row = "D,%d,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%d,%.2f,%.2f" % (
+                t_ms, ax, ay, az, gx, gy, gz, pitch_rel, roll_rel, vz, pitch_bias, roll_bias,
                 servos[0].angle, servos[1].angle, servos[2].angle, servos[3].angle,
-                1 if state["locked"] else 0)
+                1 if state["locked"] else 0, drive_left, drive_right)
             try:
                 sock.sendto(row.encode(), laptop)
             except OSError:
@@ -507,10 +708,11 @@ def main():
                 laptop = None
             if PRINT_STATUS:
                 print("t=%.1fs pitch=%.1f roll=%.1f vz=%.2f drift=%.2f,%.2f servos=%.0f,%.0f,%.0f,%.0f "
-                      "locked=%d laptop=%s imu_err=%d send_err=%d" % (
-                          t_ms / 1000, pitch, roll, vz, pitch_bias, roll_bias,
+                      "locked=%d drive=%.2f,%.2f laptop=%s imu_err=%d send_err=%d" % (
+                          t_ms / 1000, pitch_rel, roll_rel, vz, pitch_bias, roll_bias,
                           servos[0].angle, servos[1].angle, servos[2].angle, servos[3].angle,
-                          state["locked"], "yes" if laptop else "no", imu_errors, send_errors))
+                          state["locked"], drive_left, drive_right,
+                          "yes" if laptop else "no", imu_errors, send_errors))
 
 
 main()

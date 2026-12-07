@@ -12,13 +12,20 @@ and lets you type commands to the Pico:
     set pitch_kp 1.5 pitch_ki 0.2   several at once
     lock / unlock          hold servos at centre / run active suspension
     reset                  clear the PID integrals
+    zero                   re-centre the IMU: the current angle becomes "level"
+    drive 0.3 0.3          left/right motor speed -1..1 (only runs for 0.5 s -
+                           use laptop_gui.py to actually drive)
     show                   show the latest data row
     quit                   stop and close the log file
 
 Settings for "set":  pitch_kp pitch_ki pitch_kd pitch_max
                      roll_kp  roll_ki  roll_kd  roll_max
                      heave_kp heave_ki heave_kd heave_max
-                     target_pitch target_roll
+                     target_pitch target_roll  pitch_zero roll_zero
+                     flip_pitch flip_roll swap_axes upside_down   (0 or 1)
+                     imu_fwd_m imu_left_m   (IMU position from tilt centre, m)
+                     fl_center fl_travel  fr_center fr_travel   (servo origin
+                     rl_center rl_travel  rr_center rr_travel    and +- range)
 
 Changes are lost when the Pico restarts - copy good values into main.py.
 """
@@ -32,7 +39,7 @@ import time
 # Must match DATA_COLUMNS in main.py on the Pico.
 DATA_COLUMNS = ("time_ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,"
                 "pitch_deg,roll_deg,vz_ms,pitch_drift_dps,roll_drift_dps,"
-                "fl_deg,fr_deg,rl_deg,rr_deg,locked")
+                "fl_deg,fr_deg,rl_deg,rr_deg,locked,drive_left,drive_right")
 
 
 def main():
